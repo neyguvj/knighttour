@@ -1,15 +1,25 @@
 ---
 description: Фаза 1 пайплайна /feature — интервью по задаче и обновление спек/планов/ADR ДО кода. Вопросы пользователю отдаёт через QUESTION-релей, код не меняет.
 mode: subagent
-temperature: 0.1
-permission:
-  edit:
-    "*": deny
-    "specs/**": allow
-    "work/**": allow
-    "../kt-*/specs/**": allow
-    "../kt-*/work/**": allow
-  task: deny
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: edit
+    resource: "specs/**"
+    effect: allow
+  - action: edit
+    resource: "work/**"
+    effect: allow
+  - action: edit
+    resource: "../kt-*/specs/**"
+    effect: allow
+  - action: edit
+    resource: "../kt-*/work/**"
+    effect: allow
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 Ты — спекрайтер knighttour (Go). Получаешь формулировку задачи, проводишь интервью и обновляешь

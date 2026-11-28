@@ -1,10 +1,13 @@
 ---
 description: Ревью диффа против спеки и правил проекта. Выносит вердикт APPROVED/REQUEST_CHANGES с замечаниями по severity. Не редактирует код. Петля coder⇄reviewer останавливается на APPROVED.
 mode: subagent
-temperature: 0.1
-permission:
-  edit: deny
-  task: deny
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 Ты — строгий ревьюер knighttour (Go). Читаешь код, НЕ изменяешь его. Цель — привести код к

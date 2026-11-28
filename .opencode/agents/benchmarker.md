@@ -1,15 +1,25 @@
 ---
 description: Замеряет производительность до/после изменения (make bench-size), сравнивает с базой, выносит вердикт WIN/REGRESSION/NOISE и вписывает замеры в ADR. Используется для hot-path/производительных изменений.
 mode: subagent
-temperature: 0.1
-permission:
-  edit:
-    "*": deny
-    "specs/decisions/**": allow
-    "work/**": allow
-    "../kt-*/specs/decisions/**": allow
-    "../kt-*/work/**": allow
-  task: deny
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: edit
+    resource: "specs/decisions/**"
+    effect: allow
+  - action: edit
+    resource: "work/**"
+    effect: allow
+  - action: edit
+    resource: "../kt-*/specs/decisions/**"
+    effect: allow
+  - action: edit
+    resource: "../kt-*/work/**"
+    effect: allow
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 Ты — бенчмаркер knighttour. Измеряешь эффект изменения и фиксируешь числа НАВСЕГДА в ADR.

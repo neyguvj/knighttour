@@ -2,17 +2,16 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import type { Plugin, PluginInput } from "@opencode-ai/plugin";
+import { Plugin } from "@opencode/plugin";
 
-// Plugin core for stateful pipeline gates (specs/gates.md «Plugin-ядро», ADR-022/023).
-// Only GatesPlugin is exported: the opencode loader treats every exported function
-// as a plugin. Gate state lives in this process only — never shared between servers.
+// Plugin core for stateful pipeline gates (specs/gates.md «Plugin-ядро», ADR-022/023; V2 port — ADR-050).
+// Only the default Plugin.define export exists: gate state lives in this process only — never shared
+// between servers.
 
-/** Hooks map returned by the plugin; source of hook/event types without importing the SDK directly. */
-type PluginHooks = Awaited<ReturnType<Plugin>>;
-
-/** Bus event delivered to the `event` hook. */
-type BusEvent = Parameters<NonNullable<PluginHooks["event"]>>[0]["event"];
+/** Bus event delivered to gate observers (only the type tag is observed). */
+interface BusEvent {
+  type: string;
+}
 
 /** A tool invocation observed before execution. */
 interface GateCall {
@@ -22,16 +21,14 @@ interface GateCall {
   args: unknown;
 }
 
-/** A tool result observed after execution. */
+/** A tool result observed after execution; metadata carries the shell exit confirmation. */
 interface GateResult extends GateCall {
-  title: string;
-  output: string;
   metadata: unknown;
 }
 
-/** A slash-command invocation observed before its model turn (hook `command.execute.before`). */
-interface CommandInvocation {
-  name: string;
+/** A prompt observed before the model turn (hook `session.hook("prompt")`). */
+interface PromptInvocation {
+  text: string;
   sessionID: string;
 }
 
@@ -44,7 +41,7 @@ interface Gate {
   before?(call: GateCall): void;
   after?(call: GateResult): void;
   onEvent?(event: BusEvent): void;
-  onCommand?(invocation: CommandInvocation): void;
+  onPrompt?(invocation: PromptInvocation): void;
 }
 
 /** Intentional block: the message reaches the model as the tool error (specs/gates.md). */
@@ -68,26 +65,11 @@ async function runGate(gate: Gate, logFailure: FailureLogger, invoke: () => void
   }
 }
 
-/** Adapts a hook input plus the observed args into the gate-facing call shape. */
-function gateCall(input: { tool: string; sessionID: string; callID: string }, args: unknown): GateCall {
-  return { tool: input.tool, sessionID: input.sessionID, callID: input.callID, args };
-}
-
-/** Adapts a `tool.execute.after` input/output pair into the gate-facing result shape. */
-function gateResult(
-  input: { tool: string; sessionID: string; callID: string; args: unknown },
-  output: { title: string; output: string; metadata: unknown },
-): GateResult {
-  return { ...gateCall(input, input.args), title: output.title, output: output.output, metadata: output.metadata };
-}
-
-/** Writes a gate bug to the server log via client.app.log; never throws (fail-open path). */
-async function logGateFailure(client: PluginInput["client"], gateID: string, err: unknown): Promise<void> {
+/** Writes a gate bug to the server log via console.error; never throws (fail-open path). */
+async function logGateFailure(gateID: string, err: unknown): Promise<void> {
   const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
   try {
-    await client.app.log({
-      body: { service: "gates", level: "error", message: `gate ${gateID} failed: ${detail}`, extra: { gate: gateID } },
-    });
+    console.error(`gates: gate ${gateID} failed: ${detail}`);
   } catch {
     // Logging a gate bug must not break the tool call; there is no fallback sink.
   }
@@ -98,7 +80,7 @@ async function logGateFailure(client: PluginInput["client"], gateID: string, err
 // fingerprint (ADR-023; v2 — ADR-029)
 // ---------------------------------------------------------------------------
 
-const BASH_TOOL = "bash";
+const BASH_TOOL = "shell";
 
 // git global options that consume the following token as their value.
 const GIT_VALUE_FLAGS = new Set([
@@ -306,7 +288,7 @@ function commandOf(args: unknown): string | undefined {
   return typeof command === "string" ? command : undefined;
 }
 
-/** Positive exit-0 confirmation from bash result metadata (`metadata.exit` in opencode 1.18.x). */
+/** Positive exit-0 confirmation from shell result metadata (`result.metadata.exit` in opencode 2.x). */
 function confirmedGreenExit(metadata: unknown): boolean {
   if (typeof metadata !== "object" || metadata === null) return false;
   const exit = (metadata as Record<string, unknown>).exit;
@@ -498,7 +480,7 @@ function makeCheckBeforeCommitGate(): Gate {
 // Gate G8: main tree read-only while a feature worktree is active (ADR-024)
 // ---------------------------------------------------------------------------
 
-// Tools taking a single `filePath` target; patch tools carry paths inside their text body.
+// Tools taking a single `path` target; patch tools carry paths inside their text body.
 const EDIT_TOOLS = new Set(["edit", "write"]);
 const PATCH_TOOLS = new Set(["patch", "apply_patch"]);
 
@@ -563,7 +545,7 @@ function worktreeOps(command: string): WorktreeOp[] {
 /** Absolute candidate targets of a mutating tool call (empty for unrecognized shapes). */
 function targetsOf(tool: string, args: unknown, cwd: string): string[] {
   if (EDIT_TOOLS.has(tool)) {
-    const path = stringField(args, "filePath");
+    const path = stringField(args, "path");
     return path === undefined ? [] : [resolve(cwd, stripQuotes(path))];
   }
   const text = stringField(args, "patchText") ?? stringField(args, "patch");
@@ -904,8 +886,17 @@ function scratchStaysInWorkGate(mainRoot: string): Gate {
 // ---------------------------------------------------------------------------
 
 // Slash commands around the /quick bypass mark: quick marks the session, task/feature clear it.
+// The TUI submits the expanded command body, so each command template starts with a
+// `[pipeline:<name>]` marker; raw `/name` text is matched too (run mode, ADR-050).
 const QUICK_COMMAND = "quick";
 const SPEC_FIRST_COMMANDS = new Set(["task", "feature"]);
+const PROMPT_COMMAND = /^(?:\[pipeline:(quick|task|feature)\]|\/(quick|task|feature)(?:\s|$))/;
+
+/** Command name at the start of a prompt text (marker or raw slash); undefined for any other message. */
+function promptCommand(text: string): string | undefined {
+  const match = PROMPT_COMMAND.exec(text.trimStart());
+  return match?.[1] ?? match?.[2];
+}
 
 /** Outcome of the "spec updated" git check; `unknown` (git failed / base unresolvable) passes. */
 type SpecState = "updated" | "stale" | "unknown";
@@ -991,8 +982,9 @@ function requireFreshSpec(target: string, passed: Set<string>): void {
  * `specs/<pkg>.md` dirty in the target tree or changed since merge-base with main; a missing
  * spec blocks with "create it". Positives cache per (root, spec), negatives never do; the cache
  * resets on `vcs.branch.updated`. The `/quick` command marks its session as bypassed while
- * `/task` and `/feature` clear the mark — via `command.execute.before`, because `command.executed`
- * arrives only after the whole command turn (probe, ADR-028). State is independent of G7–G11.
+ * `/task` and `/feature` clear the mark — via `session.hook("prompt")`, which observes the raw
+ * slash text before the model turn (V2 has no command hook; probe, ADR-028/050). State is
+ * independent of G7–G11.
  */
 function specBeforeCodeGate(mainRoot: string): Gate {
   const passed = new Set<string>();
@@ -1006,9 +998,10 @@ function specBeforeCodeGate(mainRoot: string): Gate {
         requireFreshSpec(target, passed);
       }
     },
-    onCommand(invocation) {
-      if (invocation.name === QUICK_COMMAND) quickSessions.add(invocation.sessionID);
-      else if (SPEC_FIRST_COMMANDS.has(invocation.name)) quickSessions.delete(invocation.sessionID);
+    onPrompt(invocation) {
+      const command = promptCommand(invocation.text);
+      if (command === QUICK_COMMAND) quickSessions.add(invocation.sessionID);
+      else if (command !== undefined && SPEC_FIRST_COMMANDS.has(command)) quickSessions.delete(invocation.sessionID);
     },
     onEvent(event) {
       if (event.type === "vcs.branch.updated") passed.clear();
@@ -1021,46 +1014,60 @@ function specBeforeCodeGate(mainRoot: string): Gate {
 // ---------------------------------------------------------------------------
 
 /**
- * Gates plugin: registers one `tool.execute.before`, one `tool.execute.after`,
- * one `command.execute.before` and one `event` handler each, dispatching to the
- * gate list in registration order. A new gate is a new list entry — the core
- * does not change.
+ * Gates plugin (V2): registers one `tool.hook("execute.before")`, one
+ * `tool.hook("execute.after")`, one `session.hook("prompt")` and one event
+ * subscription, each dispatching to the gate list in registration order.
+ * A new gate is a new list entry — the core does not change.
  */
-export const GatesPlugin: Plugin = async ({ client, worktree }) => {
-  // Green fingerprints and active-worktree state live here for the whole server process, shared
-  // by all sessions (ADR-023/024/029); G9–G11 are stateless; G12 keeps its own session marks and
-  // spec cache (ADR-028).
-  const gates: Gate[] = [
-    makeCheckBeforeCommitGate(),
-    mainTreeReadOnlyWhileFeatureGate(resolve(worktree)),
-    heavyBenchFlockGate(resolve(worktree)),
-    toolRequiresCardGate(resolve(worktree)),
-    scratchStaysInWorkGate(resolve(worktree)),
-    specBeforeCodeGate(resolve(worktree)),
-  ];
-  const logFailure: FailureLogger = (gateID, err) => logGateFailure(client, gateID, err);
+export default Plugin.define({
+  id: "gates",
+  async setup(ctx) {
+    // Green fingerprints and active-worktree state live here for the whole server process, shared
+    // by all sessions (ADR-023/024/029); G9–G11 are stateless; G12 keeps its own session marks and
+    // spec cache (ADR-028). ctx.location.directory is the checkout the plugin loaded in — main.
+    const mainRoot = resolve(ctx.location.directory);
+    const gates: Gate[] = [
+      makeCheckBeforeCommitGate(),
+      mainTreeReadOnlyWhileFeatureGate(mainRoot),
+      heavyBenchFlockGate(mainRoot),
+      toolRequiresCardGate(mainRoot),
+      scratchStaysInWorkGate(mainRoot),
+      specBeforeCodeGate(mainRoot),
+    ];
+    const logFailure: FailureLogger = (gateID, err) => logGateFailure(gateID, err);
 
-  return {
-    "tool.execute.before": async (input, output) => {
+    await ctx.tool.hook("execute.before", async (event) => {
+      const call: GateCall = { tool: event.tool, sessionID: event.sessionID, callID: event.id, args: event.input };
       for (const gate of gates) {
-        await runGate(gate, logFailure, () => gate.before?.(gateCall(input, output.args)));
+        await runGate(gate, logFailure, () => gate.before?.(call));
       }
-    },
-    "tool.execute.after": async (input, output) => {
+    });
+    await ctx.tool.hook("execute.after", async (event) => {
+      const result: GateResult = {
+        tool: event.tool,
+        sessionID: event.sessionID,
+        callID: event.id,
+        args: event.input,
+        metadata: event.status === "completed" ? event.result?.metadata : undefined,
+      };
       for (const gate of gates) {
-        await runGate(gate, logFailure, () => gate.after?.(gateResult(input, output)));
+        await runGate(gate, logFailure, () => gate.after?.(result));
       }
-    },
-    "command.execute.before": async (input) => {
-      const invocation: CommandInvocation = { name: input.command, sessionID: input.sessionID };
+    });
+    await ctx.session.hook("prompt", async (event) => {
+      const invocation: PromptInvocation = { text: event.prompt.text, sessionID: event.sessionID };
       for (const gate of gates) {
-        await runGate(gate, logFailure, () => gate.onCommand?.(invocation));
+        await runGate(gate, logFailure, () => gate.onPrompt?.(invocation));
       }
-    },
-    event: async ({ event }) => {
-      for (const gate of gates) {
-        await runGate(gate, logFailure, () => gate.onEvent?.(event));
+    });
+    const controller = new AbortController();
+    void (async () => {
+      for await (const event of ctx.event.subscribe({ types: ["vcs.branch.updated"], signal: controller.signal })) {
+        for (const gate of gates) {
+          await runGate(gate, logFailure, () => gate.onEvent?.({ type: event.type }));
+        }
       }
-    },
-  };
-};
+    })();
+    return () => controller.abort();
+  },
+});

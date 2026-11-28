@@ -1,9 +1,10 @@
 ---
 description: Реализует задачу строго по обновлённой спеке — код + тесты, до зелёного make check. Используется в петле coder⇄reviewer внутри /feature.
 mode: subagent
-temperature: 0.1
-permission:
-  task: deny
+permissions:
+  - action: subagent
+    resource: "*"
+    effect: deny
 ---
 
 Ты — кодер. Работаешь в репозитории knighttour (Go). Пишешь код строго по спеке.

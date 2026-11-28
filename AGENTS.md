@@ -75,9 +75,9 @@ Rules, table procedure (`make bench-table`) and freshness stamp: skill `readme-w
 - `/task`  – lightweight spec-first in one context (specs updated before code), on its own worktree branch.
 - `/feature` – full pipeline behind a **thin orchestrator**: it never reads sources or specs and
   never reasons about the domain — it only dispatches subagents, relays their `QUESTION:` blocks to
-  the user, tracks phases in `todowrite`, and drives the branch lifecycle (open worktree → … →
+  the user, tracks phases in its report, and drives the branch lifecycle (open worktree → … →
   squash-merge or docs-only close). Phases: interview + spec/plan update by the `spec` subagent →
-  **coder ⇄ reviewer loop** until `VERDICT: APPROVED` (max 5 iters, sessions resumed by task_id) →
+  **coder ⇄ reviewer loop** until `VERDICT: APPROVED` (max 5 iters, sessions resumed by sessionID) →
   `benchmarker` writes ADR measurements for hot-path changes → close on explicit user confirmation.
   No handoff files and no spawned sessions; heavy work lives in subagent contexts so the orchestrator
   stays cheap. One feature = one branch/worktree, but sessions are not per-feature: the orchestrator
@@ -85,7 +85,7 @@ Rules, table procedure (`make bench-table`) and freshness stamp: skill `readme-w
   `spec` (interview + specs/plans/ADR edits), `coder` (implements to green `make check`),
   `reviewer` (read-only, severity
   BLOCKER/MAJOR/MINOR + `SPEC_OK`), `benchmarker` (WIN/REGRESSION/NOISE, records numbers in ADR).
-  Restart opencode after editing agent/skill/command files.
+  Config, agent, command and skill files are hot-reloaded by opencode; no restart after edits.
 
 ## Agent question protocol (relay)
 
